@@ -48,6 +48,7 @@ from sklearn.metrics.pairwise import pairwise_distances
 
 to compute distances between 2 sets of samples.
 """
+
 import numpy as np
 import pandas as pd
 
@@ -58,6 +59,7 @@ from sklearn.model_selection import BaseCrossValidator
 
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.validation import validate_data
+from sklearn.utils.multiclass import check_classification_targets
 from sklearn.metrics.pairwise import pairwise_distances
 
 
@@ -82,6 +84,17 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        # Validate input data. We pass 'self' to ensure compatibility checks.
+        X, y = validate_data(self, X=X, y=y)
+
+        # Ensure the target is a classification target (not regression)
+        check_classification_targets(y)
+
+        # Store the training data
+        self.X_ = X
+        self.y_ = y
+        self.classes_ = np.unique(y)
+
         return self
 
     def predict(self, X):
@@ -97,7 +110,23 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-        y_pred = np.zeros(X.shape[0])
+        check_is_fitted(self)
+        X = validate_data(self, X=X, reset=False)
+
+        # Compute pairwise distances between test points and training points
+        dist = pairwise_distances(X, self.X_)
+
+        # Find the indices of the 'n_neighbors' nearest points
+        neigh_ind = np.argsort(dist, axis=1)[:, : self.n_neighbors]
+        neigh_labels = self.y_[neigh_ind]
+
+        # Predict the label by majority vote
+        y_pred = np.empty(X.shape[0], dtype=self.y_.dtype)
+        for i, row in enumerate(neigh_labels):
+            # Find the most frequent label in the neighbors
+            values, counts = np.unique(row, return_counts=True)
+            y_pred[i] = values[np.argmax(counts)]
+
         return y_pred
 
     def score(self, X, y):
@@ -111,11 +140,16 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
             target values.
 
         Returns
-        ----------
+        -------
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        check_is_fitted(self)
+        X, y = validate_data(self, X=X, y=y, reset=False)
+
+        # Calculate accuracy
+        y_pred = self.predict(X)
+        return np.mean(y_pred == y)
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -134,7 +168,7 @@ class MonthlySplit(BaseCrossValidator):
         To use the index as column just set `time_col` to `'index'`.
     """
 
-    def __init__(self, time_col='index'):  # noqa: D107
+    def __init__(self, time_col="index"):  # noqa: D107
         self.time_col = time_col
 
     def get_n_splits(self, X, y=None, groups=None):
@@ -155,9 +189,23 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        # Get the date column
+        if self.time_col == "index":
+            dates = X.index
+        else:
+            dates = X[self.time_col]
 
-    def split(self, X, y, groups=None):
+        # Get unique months
+        dates = pd.to_datetime(dates)
+        if isinstance(dates, pd.Series):
+            unique_months = dates.dt.to_period("M").unique()
+        else:
+            unique_months = dates.to_period("M").unique()
+
+        # We need at least 2 consecutive months to have 1 split
+        return max(0, len(unique_months) - 1)
+
+    def split(self, X, y=None, groups=None):
         """Generate indices to split data into training and test set.
 
         Parameters
@@ -177,12 +225,38 @@ class MonthlySplit(BaseCrossValidator):
         idx_test : ndarray
             The testing set indices for that split.
         """
+        X = pd.DataFrame(X)
 
-        n_samples = X.shape[0]
+        # Retrieve the date column/index
+        if self.time_col == "index":
+            dates = X.index
+        else:
+            if self.time_col not in X.columns:
+                raise ValueError(f"Column {self.time_col} not found in X")
+            dates = X[self.time_col]
+
+        # Validate that the data is datetime-like
+        is_dt_index = isinstance(dates, pd.DatetimeIndex)
+        is_dt_col = pd.api.types.is_datetime64_any_dtype(dates)
+        if not is_dt_index and not is_dt_col:
+            raise ValueError("The column must be of datetime type.")
+
+        # Convert to periods (Month)
+        dates = pd.to_datetime(dates)
+        if isinstance(dates, pd.Series):
+            periods = dates.dt.to_period("M")
+        else:
+            periods = dates.to_period("M")
+
+        unique_periods = sorted(periods.unique())
         n_splits = self.get_n_splits(X, y, groups)
+
+        # Generate splits for consecutive months
         for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
-            yield (
-                idx_train, idx_test
-            )
+            train_period = unique_periods[i]
+            test_period = unique_periods[i + 1]
+
+            idx_train = np.where(periods == train_period)[0]
+            idx_test = np.where(periods == test_period)[0]
+
+            yield idx_train, idx_test
